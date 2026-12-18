@@ -1,0 +1,12 @@
+{
+  "logGuildId": "1583586428498088098",
+  "logChannelId": "1583589125410390046",
+  "quarantineReleaseRoleIds": [
+    "1575220354471960737",
+    "1575188265269469314"
+  ],
+  "roleChangeWindowMs": 300000,
+  "roleChangeThreshold": 6,
+  "actionWindowMs": 900000,
+  "actionThreshold": 2
+}
