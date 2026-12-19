@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: ths-security-bot
+    runtime: node
+    plan: starter
+    rootDir: Security Bot
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    disk:
+      name: ths-security-bot-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: BOT_DATA_DIR
+        value: /var/data
+      - key: SECURITY_DISCORD_TOKEN
+        sync: false
+      - key: SECURITY_CLIENT_ID
+        sync: false

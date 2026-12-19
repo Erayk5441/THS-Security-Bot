@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const {
   ApplicationCommandOptionType,
@@ -16,8 +16,9 @@ const {
   LOG_CHANNEL_IDS,
   createLogEmbed,
   sendLog,
+  startHealthServer,
   setupBotDirectory,
-} = require('../bot-observability');
+} = require('./bot-observability');
 
 const token = process.env.SECURITY_DISCORD_TOKEN;
 const clientId = process.env.SECURITY_CLIENT_ID;
@@ -27,7 +28,14 @@ if (!token || !clientId) {
 }
 
 const configPath = path.join(__dirname, 'security-config.json');
-const statePath = path.join(__dirname, 'security-state.json');
+const defaultStatePath = path.join(__dirname, 'security-state.json');
+const statePath = process.env.BOT_DATA_DIR
+  ? path.join(path.resolve(process.env.BOT_DATA_DIR), 'security-state.json')
+  : defaultStatePath;
+if (statePath !== defaultStatePath && !fs.existsSync(statePath)) {
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  fs.copyFileSync(defaultStatePath, statePath);
+}
 const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
 state.quarantines ||= {};
@@ -54,6 +62,7 @@ const client = new Client({
   ],
 });
 setupBotDirectory(client, 'security', 'THS Security Bot');
+const healthServer = startHealthServer('THS Security Bot');
 
 const ignoredAuditActors = new Set();
 const processedAuditEntries = new Set();
@@ -832,5 +841,7 @@ client.on('error', (error) => {
 });
 client.login(token).catch((error) => {
   console.error('Security Bot giriş yapamadı:', error);
-  process.exitCode = 1;
+  healthServer.close(() => {
+    process.exitCode = 1;
+  });
 });
