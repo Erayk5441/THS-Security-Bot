@@ -55,17 +55,69 @@ state.quarantines ||= {};
 state.histories ||= {};
 state.roleReplacements ||= {};
 state.channelReplacements ||= {};
+state.whitelists ||= {};
 
-const commands = [{
-  name: 'karantina-kaldır',
-  description: 'Karantinadaki üyenin önceki rollerini geri yükler.',
-  options: [{
-    name: 'kullanici',
-    description: 'Karantinası kaldırılacak üye.',
-    type: ApplicationCommandOptionType.User,
-    required: true,
-  }],
-}];
+const whitelistProtectionChoices = [
+  { name: 'Kanal oluşturma', value: 'channelCreate' },
+  { name: 'Kanal silme', value: 'channelDelete' },
+  { name: 'Rol oluşturma', value: 'roleCreate' },
+  { name: 'Rol silme', value: 'roleDelete' },
+  { name: 'Rol düzenleme', value: 'roleUpdate' },
+  { name: 'Üye rolü ekleme/silme', value: 'memberRoleChange' },
+  { name: 'Üye atma (kick)', value: 'kick' },
+  { name: 'Üye yasaklama (ban)', value: 'ban' },
+  { name: 'Bot ekleme', value: 'botAdd' },
+  { name: 'Sunucu adı/simgesi değiştirme', value: 'guildUpdate' },
+  { name: 'Webhook oluşturma', value: 'webhookCreate' },
+  { name: 'Hepsi', value: 'all' },
+];
+
+function whitelistCommand(name, targetName, targetType, description) {
+  return {
+    name,
+    description,
+    options: [
+      {
+        name: targetName,
+        description: name === 'whitelist-add-role' ? 'Korunacak rol.' : 'Korunacak kullanıcı.',
+        type: targetType,
+        required: true,
+      },
+      {
+        name: 'koruma',
+        description: 'Whitelist’in geçerli olacağı koruma türü.',
+        type: ApplicationCommandOptionType.String,
+        required: true,
+        choices: whitelistProtectionChoices,
+      },
+    ],
+  };
+}
+
+const commands = [
+  {
+    name: 'karantina-kaldır',
+    description: 'Karantinadaki üyenin önceki rollerini geri yükler.',
+    options: [{
+      name: 'kullanici',
+      description: 'Karantinası kaldırılacak üye.',
+      type: ApplicationCommandOptionType.User,
+      required: true,
+    }],
+  },
+  whitelistCommand(
+    'whitelist-add-role',
+    'rol',
+    ApplicationCommandOptionType.Role,
+    'Bir rolü seçilen güvenlik korumasından muaf tutar.',
+  ),
+  whitelistCommand(
+    'whitelist-add-user',
+    'kullanici',
+    ApplicationCommandOptionType.User,
+    'Bir kullanıcıyı seçilen güvenlik korumasından muaf tutar.',
+  ),
+];
 
 const client = new Client({
   intents: [
@@ -93,6 +145,60 @@ function quarantineKey(guildId, userId) {
 
 function historyKey(guildId, userId, action) {
   return `${guildId}:${userId}:${action}`;
+}
+
+async function isWhitelisted(guild, executorId, action) {
+  const whitelist = state.whitelists[guild.id];
+  if (!whitelist) return false;
+  const allowed = (values) => values?.includes('all') || values?.includes(action);
+  if (allowed(whitelist.users?.[executorId])) return true;
+
+  let member = guild.members.cache.get(executorId);
+  if (!member) {
+    try {
+      member = await guild.members.fetch(executorId);
+    } catch (error) {
+      if (error.code !== 10007 && error.code !== 10013) {
+        console.error(`Whitelist rolü denetlenemedi (${guild.id}/${executorId}):`, error);
+      }
+      return false;
+    }
+  }
+  return member.roles.cache.some((role) => allowed(whitelist.roles?.[role.id]));
+}
+
+async function addWhitelistEntry(interaction) {
+  const member = await interaction.guild.members.fetch(interaction.user.id);
+  const canManage = interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator)
+    || config.quarantineReleaseRoleIds.some((roleId) => member.roles.cache.has(roleId));
+  if (!canManage) {
+    await interaction.reply({
+      embeds: [getBrandEmbed('YETKİ HATASI', 'Bu komut için Yönetici izni veya karantina yönetim rollerinden biri gerekir.', 0xff3838)],
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const isRoleCommand = interaction.commandName === 'whitelist-add-role';
+  const target = isRoleCommand
+    ? interaction.options.getRole('rol', true)
+    : interaction.options.getUser('kullanici', true);
+  const protection = interaction.options.getString('koruma', true);
+  const whitelist = state.whitelists[interaction.guildId] ||= { users: {}, roles: {} };
+  const collection = isRoleCommand ? whitelist.roles : whitelist.users;
+  const entries = collection[target.id] ||= [];
+  if (!entries.includes(protection)) entries.push(protection);
+  saveState();
+
+  const protectionLabel = whitelistProtectionChoices.find((choice) => choice.value === protection)?.name;
+  await interaction.reply({
+    embeds: [getBrandEmbed(
+      'WHITELIST GÜNCELLENDİ',
+      `${isRoleCommand ? 'Rol' : 'Kullanıcı'}: ${isRoleCommand ? `<@&${target.id}>` : `<@${target.id}>`}\nKoruma: ${protectionLabel}`,
+      0x57f287,
+    )],
+    ephemeral: true,
+  });
 }
 
 function getBrandEmbed(title, description, color = 0x176bff) {
@@ -625,6 +731,7 @@ async function releaseQuarantine(interaction) {
 }
 
 async function triggerThreshold(guild, executorId, action, records, threshold, weight = 1) {
+  if (await isWhitelisted(guild, executorId, action)) return false;
   const historyId = historyKey(guild.id, executorId, action);
   const now = Date.now();
   const isChannelAction = action === 'channelCreate' || action === 'channelDelete';
@@ -667,7 +774,8 @@ async function triggerThreshold(guild, executorId, action, records, threshold, w
   return true;
 }
 
-async function immediatelyQuarantine(guild, executorId, reason, rollback) {
+async function immediatelyQuarantine(guild, executorId, reason, rollback, protection) {
+  if (await isWhitelisted(guild, executorId, protection)) return;
   if (rollback) {
     try {
       await rollback();
@@ -826,6 +934,7 @@ async function handleBotJoin(member) {
     entry.executorId,
     `İzinsiz bot ekleme denemesi (${member.user.tag})`,
     () => rollbackBotAdd(member.guild, { targetId: member.id }),
+    'botAdd',
   );
 }
 
@@ -863,6 +972,7 @@ async function handleWebhookUpdate(channel) {
         await webhook.delete('Security Bot: izinsiz webhook oluşturma geri alındı');
       }
     },
+    'webhookCreate',
   );
 }
 
@@ -882,6 +992,7 @@ async function handleGuildUpdate(oldGuild, newGuild) {
     entry.executorId,
     'Sunucu adı veya simgesi değiştirme girişimi',
     () => rollbackGuildUpdate(newGuild, snapshot),
+    'guildUpdate',
   );
 }
 
@@ -957,7 +1068,9 @@ client.on('guildUpdate', (oldGuild, newGuild) => {
 });
 
 client.on('interactionCreate', async (interaction) => {
-  if (!interaction.isChatInputCommand() || interaction.commandName !== 'karantina-kaldır') return;
+  if (!interaction.isChatInputCommand()) return;
+  const commandName = interaction.commandName;
+  if (!['karantina-kaldır', 'whitelist-add-role', 'whitelist-add-user'].includes(commandName)) return;
   void sendLog(
     client,
     LOG_CHANNEL_IDS.commands,
@@ -980,17 +1093,21 @@ client.on('interactionCreate', async (interaction) => {
     return;
   }
   try {
-    await releaseQuarantine(interaction);
+    if (commandName === 'whitelist-add-role' || commandName === 'whitelist-add-user') {
+      await addWhitelistEntry(interaction);
+    } else {
+      await releaseQuarantine(interaction);
+    }
   } catch (error) {
-    console.error(`Karantina kaldırma başarısız (${interaction.guildId}):`, error);
+    console.error(`/${commandName} komutu başarısız (${interaction.guildId}):`, error);
     void sendLog(
       client,
       LOG_CHANNEL_IDS.errors,
-      createLogEmbed('Karantina kaldırma başarısız', `Kullanıcı: ${interaction.user.tag} (${interaction.user.id})\nSunucu: ${interaction.guild?.name || 'bilinmiyor'} (${interaction.guildId})\nHata: ${error.message || String(error)}`, 0xff3838),
-      'Karantina kaldırma hata kaydı',
+      createLogEmbed(`/${commandName} komutu başarısız`, `Kullanıcı: ${interaction.user.tag} (${interaction.user.id})\nSunucu: ${interaction.guild?.name || 'bilinmiyor'} (${interaction.guildId})\nHata: ${error.message || String(error)}`, 0xff3838),
+      'Security komutu hata kaydı',
     );
     const response = {
-      embeds: [getBrandEmbed('İŞLEM BAŞARISIZ', 'Karantina kaldırılamadı. Bot kayıtlarını ve rol sırasını kontrol edin.', 0xff3838)],
+      embeds: [getBrandEmbed('İŞLEM BAŞARISIZ', 'Komut tamamlanamadı. Bot kayıtlarını ve izinlerini kontrol edin.', 0xff3838)],
       ephemeral: true,
     };
     if (interaction.deferred || interaction.replied) {
