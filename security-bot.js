@@ -6,6 +6,7 @@ const {
   ApplicationCommandOptionType,
   AuditLogEvent,
   Client,
+  ChannelType,
   EmbedBuilder,
   GatewayIntentBits,
   PermissionsBitField,
@@ -23,8 +24,9 @@ const {
 const token = process.env.SECURITY_DISCORD_TOKEN;
 const clientId = process.env.SECURITY_CLIENT_ID;
 const testGuildId = process.env.SECURITY_GUILD_ID;
-if (!token || !clientId) {
-  throw new Error('SECURITY_DISCORD_TOKEN ve SECURITY_CLIENT_ID ortam değişkenleri zorunludur.');
+const moderationBotClientId = process.env.MODERATION_CLIENT_ID;
+if (!token || !clientId || !moderationBotClientId) {
+  throw new Error('SECURITY_DISCORD_TOKEN, SECURITY_CLIENT_ID ve ticket kanallarını ayırt etmek için MODERATION_CLIENT_ID ortam değişkenleri zorunludur.');
 }
 
 const configPath = path.join(__dirname, 'security-config.json');
@@ -32,15 +34,27 @@ const defaultStatePath = path.join(__dirname, 'security-state.json');
 const statePath = process.env.BOT_DATA_DIR
   ? path.join(path.resolve(process.env.BOT_DATA_DIR), 'security-state.json')
   : defaultStatePath;
-if (statePath !== defaultStatePath && !fs.existsSync(statePath)) {
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  fs.copyFileSync(defaultStatePath, statePath);
+if (statePath !== defaultStatePath) {
+  const dataDirectory = path.dirname(statePath);
+  try {
+    fs.mkdirSync(dataDirectory, { recursive: true });
+    fs.accessSync(dataDirectory, fs.constants.R_OK | fs.constants.W_OK);
+    if (!fs.existsSync(statePath)) fs.copyFileSync(defaultStatePath, statePath);
+  } catch (error) {
+    if (error.code === 'EACCES' || error.code === 'EPERM') {
+      throw new Error(
+        `BOT_DATA_DIR yazılamıyor (${dataDirectory}). Render servisinde /var/data yoluna bağlı kalıcı disk olduğundan ve BOT_DATA_DIR=/var/data ayarlandığından emin olun. Asıl hata: ${error.message}`,
+      );
+    }
+    throw error;
+  }
 }
 const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
 state.quarantines ||= {};
 state.histories ||= {};
 state.roleReplacements ||= {};
+state.channelReplacements ||= {};
 
 const commands = [{
   name: 'karantina-kaldır',
@@ -193,6 +207,106 @@ function roleSnapshot(role) {
   };
 }
 
+function isTicketChannel(channel) {
+  return channel.topic?.startsWith('ticket-option:')
+    || channel.topic?.startsWith('experience-ticket:');
+}
+
+function isModerationBotTicketAction(channel, entry) {
+  return entry.executorId === moderationBotClientId && isTicketChannel(channel);
+}
+
+function channelSnapshot(channel) {
+  const snapshot = {
+    id: channel.id,
+    name: channel.name,
+    type: channel.type,
+    position: channel.position,
+    parentId: channel.parentId,
+    permissionOverwrites: [...channel.permissionOverwrites.cache.values()].map((overwrite) => ({
+      id: overwrite.id,
+      type: overwrite.type,
+      allow: overwrite.allow.bitfield.toString(),
+      deny: overwrite.deny.bitfield.toString(),
+    })),
+  };
+  for (const property of [
+    'topic',
+    'nsfw',
+    'rateLimitPerUser',
+    'bitrate',
+    'userLimit',
+    'rtcRegion',
+    'videoQualityMode',
+    'defaultAutoArchiveDuration',
+    'defaultThreadRateLimitPerUser',
+    'defaultSortOrder',
+    'defaultForumLayout',
+  ]) {
+    if (channel[property] !== undefined && channel[property] !== null) {
+      snapshot[property] = channel[property];
+    }
+  }
+  if (channel.defaultReactionEmoji) {
+    snapshot.defaultReactionEmoji = {
+      emojiId: channel.defaultReactionEmoji.emojiId,
+      emojiName: channel.defaultReactionEmoji.emojiName,
+    };
+  }
+  if (Array.isArray(channel.availableTags)) {
+    snapshot.availableTags = channel.availableTags.map((tag) => ({
+      name: tag.name,
+      moderated: tag.moderated,
+      emojiId: tag.emojiId,
+      emojiName: tag.emojiName,
+    }));
+  }
+  return snapshot;
+}
+
+async function restoreDeletedChannel(guild, snapshot) {
+  const replacementKey = `${guild.id}:${snapshot.id}`;
+  const replacementId = state.channelReplacements[replacementKey];
+  const existing = guild.channels.cache.get(snapshot.id)
+    || (replacementId ? guild.channels.cache.get(replacementId) : null);
+  if (existing) return existing;
+
+  const parentId = snapshot.parentId
+    ? state.channelReplacements[`${guild.id}:${snapshot.parentId}`] || snapshot.parentId
+    : null;
+  const parent = parentId ? guild.channels.cache.get(parentId) : null;
+  const options = {
+    name: snapshot.name,
+    type: snapshot.type,
+    position: snapshot.position,
+    permissionOverwrites: snapshot.permissionOverwrites,
+    reason: 'Security Bot: silinen kanal geri oluşturuldu',
+    ...(parent?.type === ChannelType.GuildCategory ? { parent: parent.id } : {}),
+  };
+  for (const property of [
+    'topic',
+    'nsfw',
+    'rateLimitPerUser',
+    'bitrate',
+    'userLimit',
+    'rtcRegion',
+    'videoQualityMode',
+    'defaultAutoArchiveDuration',
+    'defaultThreadRateLimitPerUser',
+    'defaultSortOrder',
+    'defaultForumLayout',
+    'defaultReactionEmoji',
+    'availableTags',
+  ]) {
+    if (snapshot[property] !== undefined) options[property] = snapshot[property];
+  }
+
+  const channel = await guild.channels.create(options);
+  state.channelReplacements[replacementKey] = channel.id;
+  saveState();
+  return channel;
+}
+
 async function imageBuffer(url) {
   if (!url) return null;
   const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
@@ -297,6 +411,17 @@ async function rollbackRoleCreate(guild, record) {
   }
 }
 
+async function rollbackChannelCreate(guild, record) {
+  const channel = guild.channels.cache.get(record.channelId);
+  if (channel) {
+    await channel.delete('Security Bot: şüpheli kanal oluşturma geri alındı');
+  }
+}
+
+async function rollbackChannelDelete(guild, record) {
+  await restoreDeletedChannel(guild, record.channel);
+}
+
 async function rollbackBan(guild, record) {
   try {
     await guild.members.unban(record.targetId, 'Security Bot: eşik aşımı nedeniyle ban geri alındı');
@@ -364,6 +489,8 @@ const rollbackHandlers = {
   roleUpdate: rollbackRoleUpdate,
   roleDelete: rollbackRoleDelete,
   roleCreate: rollbackRoleCreate,
+  channelCreate: rollbackChannelCreate,
+  channelDelete: rollbackChannelDelete,
   ban: rollbackBan,
   guildUpdate: rollbackGuildUpdate,
   botAdd: rollbackBotAdd,
@@ -420,7 +547,7 @@ async function quarantineMember(guild, userId, reason) {
 
   const embed = getBrandEmbed(
     'SECURITY BİLDİRİMİ • İŞLEM UYGULANDI',
-    `Sunucu: ${guild.name}\nKoruma: Rol Güncelleme Koruması\nSebep: ${reason}\nUygulanan işlem: Karantina (${removedRoles.length} rol kaldırıldı${failedRoles.length ? `, ${failedRoles.length} rol kaldırılamadı` : ''})\nAlınan roller: ${removedRoles.map((roleId) => `<@&${roleId}>`).join(', ') || 'Yok'}${failedRoles.length ? `\nKaldırılamayan roller: ${failedRoles.map((roleId) => `<@&${roleId}>`).join(', ')}` : ''}`,
+    `Sunucu: ${guild.name}\nKoruma: ${reason.startsWith('channelCreate') || reason.startsWith('channelDelete') ? 'Kanal Oluşturma/Silme Koruması' : 'Rol Güncelleme Koruması'}\nSebep: ${reason}\nUygulanan işlem: Karantina (${removedRoles.length} rol kaldırıldı${failedRoles.length ? `, ${failedRoles.length} rol kaldırılamadı` : ''})\nAlınan roller: ${removedRoles.map((roleId) => `<@&${roleId}>`).join(', ') || 'Yok'}${failedRoles.length ? `\nKaldırılamayan roller: ${failedRoles.map((roleId) => `<@&${roleId}>`).join(', ')}` : ''}`,
     0xff3838,
   );
   await Promise.all([
@@ -500,7 +627,10 @@ async function releaseQuarantine(interaction) {
 async function triggerThreshold(guild, executorId, action, records, threshold, weight = 1) {
   const historyId = historyKey(guild.id, executorId, action);
   const now = Date.now();
-  const windowMs = action === 'memberRoleChange' ? config.roleChangeWindowMs : config.actionWindowMs;
+  const isChannelAction = action === 'channelCreate' || action === 'channelDelete';
+  const windowMs = isChannelAction
+    ? config.channelActionWindowMs
+    : action === 'memberRoleChange' ? config.roleChangeWindowMs : config.actionWindowMs;
   const history = (state.histories[historyId] || [])
     .filter((record) => now - record.at < windowMs);
   history.push({ at: now, weight, ...records });
@@ -515,7 +645,13 @@ async function triggerThreshold(guild, executorId, action, records, threshold, w
   saveState();
   const handler = rollbackHandlers[action];
   if (handler) {
-    for (const record of [...history].reverse()) {
+    const recordsToRollback = [...history].reverse();
+    if (action === 'channelDelete') {
+      recordsToRollback.sort((left, right) =>
+        Number(right.channel.type === ChannelType.GuildCategory)
+          - Number(left.channel.type === ChannelType.GuildCategory));
+    }
+    for (const record of recordsToRollback) {
       try {
         await handler(guild, record);
       } catch (error) {
@@ -629,6 +765,33 @@ async function handleRoleCreate(role) {
     'roleCreate',
     { roleId: role.id },
     config.actionThreshold,
+  );
+}
+
+async function handleChannelCreate(channel) {
+  const entry = await findAuditEntry(channel.guild, AuditLogEvent.ChannelCreate, channel.id);
+  if (!entry || isSecurityBotActor(entry.executorId)
+    || isModerationBotTicketAction(channel, entry)) return;
+  await triggerThreshold(
+    channel.guild,
+    entry.executorId,
+    'channelCreate',
+    { channelId: channel.id },
+    config.channelActionThreshold,
+  );
+}
+
+async function handleChannelDelete(channel) {
+  const snapshot = channelSnapshot(channel);
+  const entry = await findAuditEntry(channel.guild, AuditLogEvent.ChannelDelete, channel.id);
+  if (!entry || isSecurityBotActor(entry.executorId)
+    || isModerationBotTicketAction(channel, entry)) return;
+  await triggerThreshold(
+    channel.guild,
+    entry.executorId,
+    'channelDelete',
+    { channel: snapshot },
+    config.channelActionThreshold,
   );
 }
 
@@ -763,6 +926,14 @@ client.on('roleDelete', (role) => {
 client.on('roleCreate', (role) => {
   handleRoleCreate(role).catch((error) =>
     reportSecurityError(`Rol oluşturma olayı incelenemedi (${role.guild.id}/${role.id})`, error));
+});
+client.on('channelCreate', (channel) => {
+  handleChannelCreate(channel).catch((error) =>
+    reportSecurityError(`Kanal oluşturma olayı incelenemedi (${channel.guild.id}/${channel.id})`, error));
+});
+client.on('channelDelete', (channel) => {
+  handleChannelDelete(channel).catch((error) =>
+    reportSecurityError(`Kanal silme olayı incelenemedi (${channel.guild.id}/${channel.id})`, error));
 });
 client.on('guildMemberRemove', (member) => {
   handleMemberRemove(member).catch((error) =>

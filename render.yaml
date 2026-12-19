@@ -20,3 +20,5 @@ services:
         sync: false
       - key: SECURITY_CLIENT_ID
         sync: false
+      - key: MODERATION_CLIENT_ID
+        sync: false

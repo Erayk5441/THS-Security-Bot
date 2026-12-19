@@ -8,5 +8,7 @@
   "roleChangeWindowMs": 300000,
   "roleChangeThreshold": 6,
   "actionWindowMs": 900000,
-  "actionThreshold": 2
+  "actionThreshold": 2,
+  "channelActionWindowMs": 300000,
+  "channelActionThreshold": 2
 }
