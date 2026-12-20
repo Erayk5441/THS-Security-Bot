@@ -1,7 +1,18 @@
 const fs = require('node:fs');
 const { createServer } = require('node:http');
 const path = require('node:path');
-const { ChannelType, EmbedBuilder, PermissionsBitField } = require('discord.js');
+const {
+  ChannelType,
+  ContainerBuilder,
+  EmbedBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
+  MessageFlags,
+  PermissionsBitField,
+  SectionBuilder,
+  TextDisplayBuilder,
+  ThumbnailBuilder,
+} = require('discord.js');
 
 const LOG_GUILD_ID = '1583586428498088098';
 const BOT_DIRECTORY_CHANNEL_ID = '1583587526474473482';
@@ -44,6 +55,113 @@ function createLogEmbed(title, description, color = 0x5865f2) {
     .setTimestamp();
 }
 
+function splitComponentText(value, maxLength = 3900) {
+  const chunks = [];
+  let remaining = value;
+  while (remaining.length > maxLength) {
+    let splitAt = remaining.lastIndexOf('\n', maxLength);
+    if (splitAt < maxLength / 2) splitAt = maxLength;
+    chunks.push(remaining.slice(0, splitAt));
+    remaining = remaining.slice(splitAt).replace(/^\n/, '');
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+function embedToContainer(embed) {
+  const data = typeof embed.toJSON === 'function' ? embed.toJSON() : embed;
+  const sections = [];
+  if (data.author?.name) sections.push(`*${data.author.name}*`);
+  if (data.title) {
+    sections.push(data.url ? `## [${data.title}](${data.url})` : `## ${data.title}`);
+  }
+  if (data.description) sections.push(data.description);
+  for (const field of data.fields || []) {
+    sections.push(`**${field.name}**\n${field.value}`);
+  }
+  if (data.footer?.text) sections.push(`-# ${data.footer.text}`);
+  if (data.timestamp) sections.push(`-# <t:${Math.floor(new Date(data.timestamp).getTime() / 1000)}:f>`);
+
+  const chunks = splitComponentText(sections.join('\n\n') || '\u200b');
+  const container = new ContainerBuilder();
+  if (data.color !== undefined) container.setAccentColor(data.color);
+  if (data.thumbnail?.url) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(chunks.shift()))
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(data.thumbnail.url)),
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(chunks.shift()));
+  }
+  for (const chunk of chunks) {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(chunk));
+  }
+  if (data.image?.url) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder().setURL(data.image.url).setDescription(data.title || 'Görsel'),
+      ),
+    );
+  }
+  return container;
+}
+
+function toComponentsV2(payload) {
+  if (!payload || !Array.isArray(payload.embeds) || !payload.embeds.length) return payload;
+  const components = [];
+  if (payload.content) {
+    for (const chunk of splitComponentText(String(payload.content))) {
+      components.push(new TextDisplayBuilder().setContent(chunk));
+    }
+  }
+  components.push(...payload.embeds.map(embedToContainer), ...(payload.components || []));
+  const suppliedFlags = typeof payload.flags === 'number'
+    ? payload.flags
+    : payload.flags?.bitfield || 0;
+  const flags = suppliedFlags | MessageFlags.IsComponentsV2
+    | (payload.ephemeral ? MessageFlags.Ephemeral : 0);
+  const converted = { ...payload, components, flags };
+  delete converted.content;
+  delete converted.embeds;
+  delete converted.ephemeral;
+  return converted;
+}
+
+const patchedMethods = Symbol.for('ths.componentsV2.patchedMethods');
+
+function patchPayloadMethods(target, methodNames) {
+  if (!target) return;
+  const patched = target[patchedMethods] || new Set();
+  for (const methodName of methodNames) {
+    if (patched.has(methodName) || typeof target[methodName] !== 'function') continue;
+    const original = target[methodName];
+    target[methodName] = function sendComponentsV2(options, ...args) {
+      return original.call(this, toComponentsV2(options), ...args);
+    };
+    patched.add(methodName);
+  }
+  target[patchedMethods] = patched;
+}
+
+function patchMessageResponses(message) {
+  if (!message) return;
+  patchPayloadMethods(message, ['reply', 'edit']);
+  patchPayloadMethods(message.channel, ['send']);
+}
+
+function patchInteractionResponses(interaction) {
+  patchPayloadMethods(interaction, ['reply', 'editReply', 'followUp', 'update']);
+  patchMessageResponses(interaction.message);
+  patchPayloadMethods(interaction.channel, ['send']);
+  patchPayloadMethods(interaction.user, ['send']);
+  for (const guild of interaction.client.guilds.cache.values()) {
+    for (const channel of guild.channels.cache.values()) {
+      patchPayloadMethods(channel, ['send']);
+    }
+  }
+}
+
 async function sendLog(client, channelId, embed, label) {
   try {
     const guild = client.guilds.cache.get(LOG_GUILD_ID);
@@ -52,7 +170,7 @@ async function sendLog(client, channelId, embed, label) {
     if (!channel?.isTextBased() || typeof channel.send !== 'function') {
       throw new Error(`Log kanalı metin kanalı değil: ${channelId}`);
     }
-    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    await channel.send(toComponentsV2({ embeds: [embed], allowedMentions: { parse: [] } }));
   } catch (error) {
     console.error(`${label} merkezi log kanalına gönderilemedi (${channelId}):`, error);
   }
@@ -169,9 +287,9 @@ async function updateBotDirectory(client, botKey, botName) {
     }
   }
   if (message) {
-    await message.edit({ embeds, allowedMentions: { parse: [] } });
+    await message.edit(toComponentsV2({ embeds, allowedMentions: { parse: [] } }));
   } else {
-    message = await channel.send({ embeds, allowedMentions: { parse: [] } });
+    message = await channel.send(toComponentsV2({ embeds, allowedMentions: { parse: [] } }));
     state.messageId = message.id;
   }
   saveDirectoryState(statePath, state);
@@ -198,6 +316,9 @@ function setupBotDirectory(client, botKey, botName) {
 module.exports = {
   LOG_CHANNEL_IDS,
   createLogEmbed,
+  toComponentsV2,
+  patchInteractionResponses,
+  patchMessageResponses,
   sendLog,
   startHealthServer,
   setupBotDirectory,

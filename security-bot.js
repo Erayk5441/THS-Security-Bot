@@ -19,6 +19,8 @@ const {
   sendLog,
   startHealthServer,
   setupBotDirectory,
+  toComponentsV2,
+  patchInteractionResponses,
 } = require('./bot-observability');
 
 const token = process.env.SECURITY_DISCORD_TOKEN;
@@ -127,6 +129,7 @@ const client = new Client({
     GatewayIntentBits.GuildWebhooks,
   ],
 });
+client.on('interactionCreate', patchInteractionResponses);
 setupBotDirectory(client, 'security', 'THS Security Bot');
 const healthServer = startHealthServer('THS Security Bot');
 
@@ -246,7 +249,7 @@ async function sendCentralLog(embed) {
     return;
   }
   try {
-    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    await channel.send(toComponentsV2({ embeds: [embed], allowedMentions: { parse: [] } }));
   } catch (error) {
     reportSecurityError('Security logu gönderilemedi', error, `Kanal ID: ${config.logChannelId}`);
   }
@@ -254,7 +257,7 @@ async function sendCentralLog(embed) {
 
 async function sendUserNotice(user, embed) {
   try {
-    await user.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    await user.send(toComponentsV2({ embeds: [embed], allowedMentions: { parse: [] } }));
   } catch (error) {
     console.error(`Security DM'i ${user.id} kullanıcısına gönderilemedi:`, error);
   }
@@ -636,6 +639,19 @@ async function quarantineMember(guild, userId, reason) {
 
   const removedRoles = [];
   const failedRoles = [];
+  const getRoleName = async (roleId) => {
+    const cachedRole = guild.roles.cache.get(roleId);
+    if (cachedRole) return cachedRole.name;
+    try {
+      const role = await guild.roles.fetch(roleId);
+      return role?.name || 'Silinmiş rol';
+    } catch (error) {
+      if (error.code !== 10011) {
+        console.error(`Karantina bildirimi için rol adı alınamadı (${guild.id}/${roleId}):`, error);
+      }
+      return 'Silinmiş rol';
+    }
+  };
   ignoredAuditActors.add(client.user.id);
   try {
     for (const roleId of manageableRoleIds) {
@@ -651,9 +667,13 @@ async function quarantineMember(guild, userId, reason) {
     ignoredAuditActors.delete(client.user.id);
   }
 
+  const [removedRoleNames, failedRoleNames] = await Promise.all([
+    Promise.all(removedRoles.map(getRoleName)),
+    Promise.all(failedRoles.map(getRoleName)),
+  ]);
   const embed = getBrandEmbed(
     'SECURITY BİLDİRİMİ • İŞLEM UYGULANDI',
-    `Sunucu: ${guild.name}\nKoruma: ${reason.startsWith('channelCreate') || reason.startsWith('channelDelete') ? 'Kanal Oluşturma/Silme Koruması' : 'Rol Güncelleme Koruması'}\nSebep: ${reason}\nUygulanan işlem: Karantina (${removedRoles.length} rol kaldırıldı${failedRoles.length ? `, ${failedRoles.length} rol kaldırılamadı` : ''})\nAlınan roller: ${removedRoles.map((roleId) => `<@&${roleId}>`).join(', ') || 'Yok'}${failedRoles.length ? `\nKaldırılamayan roller: ${failedRoles.map((roleId) => `<@&${roleId}>`).join(', ')}` : ''}`,
+    `Sunucu: ${guild.name}\nKarantinaya alınan: ${member.displayName} (${member.user.tag}, ${userId})\nKoruma: ${reason.startsWith('channelCreate') || reason.startsWith('channelDelete') ? 'Kanal Oluşturma/Silme Koruması' : 'Rol Güncelleme Koruması'}\nSebep: ${reason}\nUygulanan işlem: Karantina (${removedRoles.length} rol kaldırıldı${failedRoles.length ? `, ${failedRoles.length} rol kaldırılamadı` : ''})\nAlınan roller: ${removedRoleNames.join(', ') || 'Yok'}${failedRoles.length ? `\nKaldırılamayan roller: ${failedRoleNames.join(', ')}` : ''}`,
     0xff3838,
   );
   await Promise.all([
